@@ -2641,6 +2641,7 @@ function onSchedulesExpandCompress () {
         <dd>Most of the commands can be provided in the topic with the name of schedule in the payload (where appropriate). <br>Supported command topics...
                     <ul>
                         <li>trigger</li>
+                        <li>trigger-last (no name or filters)</li>
                         <li>status</li>
                         <li>export</li>
                         <li>remove</li>
@@ -2752,6 +2753,16 @@ function onSchedulesExpandCompress () {
                     <li>This option has no output.</li>
                 </ul>
             </p>
+
+            <p><b>Restoring the latest scheduled state</b></p>
+            <p>Send <code>msg.topic = "trigger-last"</code> to manually fire just the active schedule most recently due,
+                including any solar or lunar offset. For example, put a light's on and off schedules on the same node
+                and use an Inject node after a restart to restore the light's state. Recovery only runs on request.</p>
+            <p>To limit the age of the event, use a payload command instead. This example allows one hour (in milliseconds).</p>
+            <pre class="cron-plus-code"><code>{ "command": "trigger-last", "maxAge": 3600000 }</code></pre>
+            <p>Paused, stopped and finished schedules are ignored. No match sends nothing. A tie for latest reports a
+                catchable error. The message uses the normal schedule output and the original due time as
+                <code>triggerTimestamp</code>. The run count and next scheduled time do not change.</p>
 
             <p id="cron-plus-commands-info"><b>Getting status of a schedule or removing / stopping / pausing / starting a schedule</b><br><br>
                 Topic Method...<br>

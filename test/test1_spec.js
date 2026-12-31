@@ -148,6 +148,203 @@ describe('cron-plus Node', { skip: skipUnlessNodeRed }, function () {
         })
     })
 
+    describe('trigger-last', { timeout: 5000 }, function () {
+        const load = async (t, now, options, config = {}) => {
+            const clock = sinon.useFakeTimers({ now: Date.parse(now), toFake: ['Date'] })
+            t.after(() => clock.restore())
+            await helper.load(cronplusNode, [
+                { id: 'last', type: 'cronplus', timeZone: 'UTC', options, wires: [['out']], ...config },
+                { id: 'out', type: 'helper' },
+                { id: 'done', type: 'complete', scope: ['last'], wires: [['end']] },
+                { id: 'error', type: 'catch', scope: ['last'], wires: [['end']] },
+                { id: 'end', type: 'helper' }
+            ])
+            const node = helper.getNode('last')
+            // Wait for completion even when the command should send nothing.
+            return async (msg = { payload: { command: 'trigger-last' } }) => {
+                const before = node.send.callCount
+                const done = new Promise(resolve => helper.getNode('end').once('input', resolve))
+                node.receive(msg)
+                const result = await done
+                const sent = node.send.getCalls().slice(before).filter(c => c.thisValue === node)
+                return { outputs: sent.map(c => c.args[0]), error: result.error }
+            }
+        }
+
+        it('restores just the latest state after a restart without waiting for a first run', async function (t) {
+            const run = await load(t, '2026-07-01T12:00:00Z', [
+                { name: 'summer', topic: 'rate', expression: '0 0 1 5 *', payloadType: 'str', payload: 'peak', limit: 1 },
+                { name: 'winter', topic: 'rate', expression: '0 0 1 10 *', payloadType: 'str', payload: 'regular' }
+            ])
+            const { outputs } = await run({ topic: 'trigger-last' })
+            outputs.should.have.length(1)
+            const msg = outputs[0][0]
+            msg.should.containDeep({ topic: 'rate', payload: 'peak', manualTrigger: true, scheduledEvent: false })
+            msg.cronplus.triggerTimestamp.should.equal(Date.parse('2026-05-01T00:00:00Z'))
+            const status = (await run({ topic: 'status', payload: 'summer' })).outputs[0][0].payload.result.status
+            status.should.containDeep({ count: 0, isRunning: true })
+            status.nextDate.toISOString().should.equal('2027-05-01T00:00:00.000Z')
+        })
+
+        it('uses an active dynamic date sequence and the normal fan-out pin at the exact boundary', async function (t) {
+            const run = await load(t, '2026-07-01T12:00:00.250Z', [
+                { name: 'older', expression: '* * * * * *' }
+            ], { commandResponseMsgOutput: 'fanOut', wires: [['out'], ['out'], ['out']] })
+            const { outputs } = await run({
+                payload: [
+                    { command: 'add', name: 'dates', expressionType: 'dates', expression: [Date.now() + 60000, Date.now(), Date.now() - 1000], payloadType: 'default' },
+                    { command: 'trigger-last' }
+                ]
+            })
+            outputs.should.have.length(1)
+            const [fixed, dynamic, response] = outputs[0]
+            should(fixed).be.null()
+            should(response).be.null()
+            dynamic.payload.triggerTimestamp.should.equal(Date.now())
+            dynamic.payload.config.name.should.equal('dates')
+        })
+
+        it('skips paused, stopped, finished and future-only schedules', async function (t) {
+            const run = await load(t, '2026-07-01T12:00:00Z', [
+                { name: 'paused', expression: '* * * * *' },
+                { name: 'stopped', expression: '* * * * *' },
+                { name: 'finished', expression: '* * * * *', count: 1, limit: 1 },
+                { name: 'future', expression: '0 0 0 1 1 * 2030' }
+            ])
+            const { outputs, error } = await run({
+                payload: [{ command: 'pause', name: 'paused' }, { command: 'stop', name: 'stopped' }, { command: 'trigger-last' }]
+            })
+            should.not.exist(error)
+            outputs.should.have.length(0)
+        })
+
+        it('honours maxAge in milliseconds and rejects invalid windows', async function (t) {
+            const run = await load(t, '2026-07-01T12:00:00.501Z', [{ name: 'seconds', expression: '* * * * * *' }])
+            const request = maxAge => run({ payload: { command: 'trigger-last', maxAge } })
+            const stale = await request(500)
+            stale.outputs.should.have.length(0)
+            const byTopic = await run({ topic: 'trigger-last', payload: { maxAge: 500 } })
+            byTopic.outputs.should.have.length(0)
+            const eligible = await request(501)
+            eligible.outputs[0][0].payload.triggerTimestamp.should.equal(Date.now() - 501)
+            const invalid = await request(-1)
+            invalid.outputs.should.have.length(0)
+            invalid.error.message.should.match(/maxAge/)
+        })
+
+        it('reports a catchable error instead of choosing between simultaneous actions', async function (t) {
+            const run = await load(t, '2026-07-01T12:10:00Z', [
+                { name: 'on', expression: '0 * * * *' },
+                { name: 'off', expression: '0 12 * * *' }
+            ])
+            const { outputs, error } = await run()
+            outputs.should.have.length(0)
+            error.message.should.match(/trigger-last/)
+        })
+
+        it('never treats a filtered trigger-last as a bulk trigger', async function (t) {
+            const run = await load(t, '2026-07-01T12:10:00Z', [
+                { name: 'on', expression: '0 8 * * *' },
+                { name: 'off', expression: '0 18 * * *' }
+            ])
+            const invalid = await run({ payload: { command: 'trigger-last-all' } })
+            invalid.outputs.should.have.length(0)
+            invalid.error.message.should.match(/trigger-last/)
+            const bulk = await run({ topic: 'trigger-all' })
+            bulk.outputs.should.have.length(2)
+        })
+
+        it('reports a backwards result from the scheduler without firing', async function (t) {
+            const run = await load(t, '2026-07-01T12:10:00Z', [{ name: 'on', expression: '0 * * * *' }])
+            const sequence = helper.getNode('last').tasks[0]._sequence
+            const next = sinon.stub(sequence, 'nextDate').callsFake(after => new Date(after.getTime() - 60000))
+            t.after(() => next.restore())
+            const { outputs, error } = await run()
+            outputs.should.have.length(0)
+            error.message.should.match(/backwards/)
+        })
+
+        it('uses the first pass of a fixed time in a repeated hour', async function (t) {
+            const run = await load(t, '2025-10-26T01:45:00Z', [
+                { name: 'fixed', expression: '30 1 * * *' }
+            ], { timeZone: 'Europe/London' })
+            const { outputs } = await run()
+            outputs[0][0].payload.triggerTimestamp.should.equal(Date.parse('2025-10-26T00:30:00Z'))
+        })
+
+        it('does not lose the second hourly run at the exact instant the clocks go back', async function (t) {
+            const run = await load(t, '2025-10-26T01:00:00Z', [
+                { name: 'hourly', expression: '@hourly' }
+            ], { timeZone: 'Europe/London' })
+            const { outputs } = await run()
+            outputs[0][0].payload.triggerTimestamp.should.equal(Date.now())
+        })
+
+        it('follows the live sequence through a southern hemisphere clock change', async function (t) {
+            const run = await load(t, '2026-04-04T16:30:00Z', [
+                { name: 'fixed', expression: '0,30 1,2 * * *' }
+            ], { timeZone: 'Australia/Sydney' })
+            const { outputs } = await run()
+            outputs[0][0].payload.triggerTimestamp.should.equal(Date.parse('2026-04-04T16:00:00Z'))
+        })
+
+        it('follows the first reachable run when a repeated hour starts between UTC hours', async function (t) {
+            const run = await load(t, '2026-04-04T17:00:00Z', [
+                { name: 'fixed', expression: '0,30 1,2 * * *' }
+            ], { timeZone: 'Australia/Adelaide' })
+            const { outputs } = await run()
+            outputs[0][0].payload.triggerTimestamp.should.equal(Date.parse('2026-04-04T16:30:00Z'))
+        })
+
+        it('includes a previous polar twilight exactly at the age limit', async function (t) {
+            const sun = require('suncalc').getTimes(new Date('2026-02-25T12:00:00Z'), 81, 150)
+            const due = sun.night.getTime()
+            const run = await load(t, '2026-09-15T14:20:00Z', [
+                { name: 'night', expressionType: 'solar', solarType: 'selected', solarEvents: 'nightStart,nightEnd', location: '81,150' }
+            ])
+            const { outputs } = await run({ payload: { command: 'trigger-last', maxAge: Date.now() - due } })
+            outputs[0][0].payload.triggerTimestamp.should.equal(due)
+        })
+
+        it('uses the previous moonset when a negative offset moves it before now', async function (t) {
+            const now = '2026-06-15T22:00:00Z'
+            const moon = require('suncalc').getMoonTimes(new Date(now), 55, -1.418)
+            const run = await load(t, now, [
+                { name: 'moon', expressionType: 'lunar', lunarType: 'selected', lunarEvents: ['rise', 'set'], location: '55,-1.418', offset: -30 }
+            ])
+            const { outputs, error } = await run()
+            should.not.exist(error)
+            outputs[0][0].payload.triggerTimestamp.should.equal(moon.set.getTime() - 30 * 60000)
+        })
+
+        it('resolves a custom solar angle using the node location', async function (t) {
+            const noon = '2026-06-15T12:00:00Z'
+            const sun = require('suncalc').getTimes(new Date(noon), 55, -1.418)
+            const run = await load(t, noon, [
+                { name: 'dawn', expressionType: 'solar', solarType: 'altitudeRising', solarAltitude: -6 }
+            ], { defaultLocationType: 'fixed', defaultLocation: '55,-1.418' })
+            const { outputs } = await run()
+            const event = outputs[0][0].payload
+            event.status.solarEvent.should.equal('altitudeRise')
+            event.triggerTimestamp.should.equal(sun.dawn.getTime())
+        })
+
+        it('reports the offset sunrise even when sunset is next', async function (t) {
+            const noon = '2026-06-15T12:00:00Z'
+            const sun = require('suncalc').getTimes(new Date(noon), 55, -1.418)
+            const run = await load(t, noon, [
+                { name: 'sun', expressionType: 'solar', solarType: 'selected', solarEvents: ['sunrise', 'sunset'], location: '55,-1.418', offset: '30' },
+                { name: 'early', expression: '0 3 * * *' }
+            ])
+            const { outputs, error } = await run()
+            should.not.exist(error)
+            const event = outputs[0][0].payload
+            event.config.name.should.equal('sun')
+            event.status.solarEvent.should.equal('sunrise')
+            event.triggerTimestamp.should.equal(sun.sunrise.getTime() + 30 * 60000)
+        })
+    })
+
     describe('node shutdown', function () {
         it('should release interval timers after every deploy', async function () {
             const clock = sinon.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })

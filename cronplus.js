@@ -99,6 +99,7 @@ function ensureAltitudeAngleRegistered (angle) {
 // commands not supported by topic are : add/update & describe
 const controlTopics = [
     { command: 'trigger', payloadIsName: true },
+    { command: 'trigger-last', payloadIsName: false },
     { command: 'status', payloadIsName: true },
     { command: 'list', payloadIsName: true },
     { command: 'export', payloadIsName: true },
@@ -442,13 +443,13 @@ function _describeExpression (expression, expressionType, timeZone, offset, sola
                         result.prettyNext = label + ` in ${prettyMs(ms, { secondsDecimalDigits: 0, verbose: true })}`
                     }
                 } else {
-                    result.description = "Solar Events: '" + solarEvents.split(',').join(', ') + "'"
+                    result.description = "Solar Events: '" + String(solarEvents).split(',').join(', ') + "'"
                 }
             } else if (expressionType === 'lunar') {
                 if (lunarType === 'all') {
                     result.description = 'All Lunar Events'
                 } else {
-                    result.description = "Lunar Events: '" + lunarEvents.split(',').join(', ') + "'"
+                    result.description = "Lunar Events: '" + String(lunarEvents).split(',').join(', ') + "'"
                 }
             } else {
                 if (count === 1) {
@@ -933,11 +934,7 @@ function getSolarTimes (lat, lng, elevation, solarEvents, startDate = null, offs
  * @returns {{solarState: object, nextEvent: (string|null), nextEventTime: (Date|null), nextEventTimeOffset: (Date|null), eventTimes: Array}}
  */
 function getAltitudeSolarTimes (lat, lng, angleDegrees, startDate, offset, solarType) {
-    const angle = parseFloat(angleDegrees)
-    const direction = solarType === 'altitudeRising' ? 'rise' : 'set'
-    const eventName = solarType === 'altitudeRising' ? 'altitudeRise' : 'altitudeSet'
-    const names = ensureAltitudeAngleRegistered(angle)
-    const internalName = direction === 'rise' ? names.riseName : names.setName
+    const { eventName, internalName } = altitudeEventNames(solarType, angleDegrees)
 
     offset = isNumber(offset) ? parseInt(offset) : 0
     startDate = startDate ? new Date(startDate) : new Date()
@@ -972,6 +969,13 @@ function getAltitudeSolarTimes (lat, lng, angleDegrees, startDate, offset, solar
         nextEventTimeOffset: futureEvent ? futureEvent.timeOffset : null,
         eventTimes: futureEvent ? [futureEvent] : []
     }
+}
+
+function altitudeEventNames (solarType, angleDegrees) {
+    const names = ensureAltitudeAngleRegistered(parseFloat(angleDegrees))
+    return solarType === 'altitudeRising'
+        ? { eventName: 'altitudeRise', internalName: names.riseName }
+        : { eventName: 'altitudeSet', internalName: names.setName }
 }
 
 function getLunarTimes (lat, lng, elevation, lunarEvents, startDate = null, offset = 0) {
@@ -1107,6 +1111,99 @@ function getLunarTimes (lat, lng, elevation, lunarEvents, startDate = null, offs
         // allTimes: sorted,
         // eventTimesByType: resultCategories
     }
+}
+
+// Cronos supplies nextDate(after), with the live node's timezone and DST
+// options. Find the most recent scheduled time without walking every tick.
+function lastSequenceTime (sequence, now) {
+    // Explicit dates are already sorted by Cronos and can include milliseconds.
+    if (sequence._dates) {
+        for (let i = sequence._dates.length - 1; i >= 0; i--) {
+            const date = sequence._dates[i]
+            if (date <= now) return { timestamp: date.getTime() }
+        }
+        return null
+    }
+
+    const nextAt = time => {
+        const next = sequence.nextDate(new Date(time - 1))
+        if (next && next < time - 1) throw new Error('trigger-last received a backwards date from the scheduler')
+        return next && next >= time && next <= now ? next.getTime() : null
+    }
+    function bisect (start, end, step) {
+        let low = Math.ceil(start / step)
+        let high = Math.floor(end / step)
+        let last = null
+        while (low <= high) {
+            const mid = Math.floor((low + high) / 2)
+            const next = nextAt(mid * step)
+            if (next === null) {
+                high = mid - 1
+            } else {
+                last = next
+                low = Math.floor(next / step) + 1
+            }
+        }
+        return last
+    }
+
+    const hour = 3600000
+    const coarse = bisect(0, now, hour)
+    if (coarse === null) return null
+
+    // Starting inside a repeated hour can skip the first run. Walk the
+    // candidate hour with two hours on either side, following any jumps
+    // returned by Cronos. Quarter-hour boundaries also cover :30 and :45
+    // zones. Only the final quarter needs a second-resolution search.
+    const anchor = Math.floor(coarse / hour) * hour
+    const quarter = hour / 4
+    let last = null
+    for (let time = anchor - 2 * hour; time <= now && time <= anchor + 3 * hour; time += quarter) {
+        if (last !== null && time <= last) continue
+        const next = nextAt(time)
+        if (next === null) break
+        last = next
+    }
+    if (last === null) return null
+    const exact = bisect(last + 1, Math.min(now, last + quarter), 1000)
+    return { timestamp: exact === null ? last : exact }
+}
+
+// The live sun/moon sequence only contains future dates. Walk solar or
+// lunar days backwards from the unshifted instant, then compare due times
+// including the offset. Allow a full year for seasonal altitude crossings.
+function lastSunMoonEvent (task, now) {
+    const lunar = task.node_expressionType === 'lunar'
+    const { lat, lon } = coordParser(task.node_location)
+    const offset = (parseInt(task.node_offset) || 0) * 60000
+    const altitude = ALTITUDE_SOLAR_TYPES.includes(task.node_solarType)
+        ? altitudeEventNames(task.node_solarType, task.node_solarAltitude)
+        : null
+    let events
+    if (lunar) {
+        events = task.node_lunarType === 'all' ? PERMITTED_LUNAR_EVENTS : task.node_lunarEvents
+    } else if (altitude) {
+        events = [altitude.internalName]
+    } else {
+        events = task.node_solarType === 'all' ? PERMITTED_SOLAR_EVENTS : task.node_solarEvents
+    }
+    const names = String(events).split(',').map(s => s.trim())
+    const getTimes = lunar ? SunCalc.getMoonTimes : getSunTimes
+    const day = 86400000
+    // Include the adjacent day for events near solar midnight.
+    for (let d = 1; d >= -366; d--) {
+        const times = getTimes(new Date(now - offset + d * day), lat, lon)
+        let last = null
+        for (const name of names) {
+            if (!times[name]) continue
+            const timestamp = times[name].getTime() + offset
+            if (timestamp <= now && (!last || timestamp > last.timestamp)) {
+                last = { timestamp, event: altitude ? altitude.eventName : name }
+            }
+        }
+        if (last) return last
+    }
+    return null
 }
 
 function exportTask (task, includeStatus) {
@@ -1371,7 +1468,7 @@ module.exports = function (RED) {
                 }, 4000)
             }
         }
-        const sendMsg = async (node, task, cronTimestamp, manualTrigger) => {
+        const sendMsg = async (node, task, cronTimestamp, manualTrigger, event) => {
             if (!task) {
                 node.status({ fill: 'grey', shape: 'dot', text: 'Nothing to trigger' })
                 node.warn('No schedule available to trigger')
@@ -1382,7 +1479,7 @@ module.exports = function (RED) {
             msg.cronplus.triggerTimestamp = cronTimestamp
             const isSolar = task.node_expressionType === 'solar'
             const isLunar = task.node_expressionType === 'lunar'
-            const se = (isSolar || isLunar) ? node.nextEvent : ''
+            const se = (isSolar || isLunar) ? (event || node.nextEvent) : ''
             msg.cronplus.status = getTaskStatus(node, task, { includeSolarStateOffset: true, includeLunarStateOffset: true })
             if (se) msg.cronplus.status.solarEvent = se
             msg.cronplus.config = exportTask(task)
@@ -1425,7 +1522,7 @@ module.exports = function (RED) {
             }
         }
 
-        (async function () {
+        const schedulesReady = (async function () {
             try {
                 node.status({})
                 node.nextDate = null
@@ -1505,6 +1602,9 @@ module.exports = function (RED) {
                     payload = {
                         command: controlTopic.command
                     }
+                    if (controlTopic.command === 'trigger-last' && isObject(msg.payload)) {
+                        payload.maxAge = msg.payload.maxAge
+                    }
                 }
             }
 
@@ -1567,8 +1667,15 @@ module.exports = function (RED) {
                                 await sendMsg(node, tt, Date.now(), true)
                             }
                             break
-                        case 'trigger-': // multiple
-                            if (node.tasks) {
+                        case 'trigger-':
+                            if (actionParts[1] === 'last') {
+                                if (action !== 'trigger-last' || cmd.name) {
+                                    throw new Error('trigger-last works across active schedules and takes no name or filters')
+                                }
+                                await schedulesReady
+                                const last = getLastTask(node.tasks, cmd.maxAge)
+                                if (last) await sendMsg(node, last.task, last.timestamp, true, last.event)
+                            } else if (node.tasks) {
                                 for (let index = 0; index < node.tasks.length; index++) {
                                     const task = node.tasks[index]
                                     if (task && (cmdAll || taskFilterMatch(task, cmdFilter))) {
@@ -2298,6 +2405,28 @@ module.exports = function (RED) {
                 node.status({})
             }
         }
+
+        function getLastTask (tasks, maxAge) {
+            if (maxAge !== undefined && (!Number.isSafeInteger(maxAge) || maxAge < 0)) {
+                throw new Error('trigger-last expects maxAge to be a non-negative integer in milliseconds')
+            }
+            const now = Date.now()
+            const since = maxAge === undefined ? -Infinity : now - maxAge
+            let last = null
+            let tied = false
+            for (const task of tasks || []) {
+                if (!taskFilterMatch(task, 'active')) continue
+                const match = (task.node_expressionType === 'solar' || task.node_expressionType === 'lunar')
+                    ? lastSunMoonEvent(task, now)
+                    : lastSequenceTime(task._expression || task._sequence, now)
+                if (!match || match.timestamp < since || (last && match.timestamp < last.timestamp)) continue
+                tied = last !== null && match.timestamp === last.timestamp
+                last = { task, ...match }
+            }
+            if (tied) throw new Error('trigger-last cannot choose between schedules due at the same time')
+            return last
+        }
+
         function getNextTask (tasks) {
             try {
                 const now = new Date()
