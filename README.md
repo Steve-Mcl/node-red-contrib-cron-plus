@@ -42,6 +42,7 @@ FEATURES
     * start, start-all, start-all-dynamic, start-all-static
     * pause, pause-all, pause-all-dynamic, pause-all-static
     * next (as of v2.0.0)
+    * [trigger-last](#restoring-a-scheduled-state) to reapply the most recent scheduled state on demand
   * Ability to add, remove, list, export, stop, start, pause schedules by a command payload input. Examples include...
     * add - add one or more dynamic schedules
     * describe - describe solar events or cron expression (without the need to add a schedule)
@@ -84,6 +85,23 @@ A lunar schedule takes the same shape as a solar one, using `expressionType: "lu
 
 > [!TIP]
 > At high latitudes the moon can stay above or below the horizon for days at a time. During such periods `rise`/`set` events simply do not occur and the schedule waits for the next real occurrence.
+
+Restoring a scheduled state
+---------------------------
+
+Suppose a light switches on at sunset and off at sunrise. If the power goes out overnight and comes back at noon, the light may have missed its off signal. Send `msg.topic = "trigger-last"` to the cronplus node to send just the latest action (off). To request this on startup, wire an Inject node set to fire once after deploy. Nothing is replayed automatically.
+
+The node calculates what was due from its current **active** schedules, including restored dynamic ones. It uses the configured timezone and any sun or moon offsets. No history of past messages is needed. Use one node per independent set of actions and send absolute values such as on/off. Repeating a toggle or an increment would change the state again.
+
+This payload limits recovery to the last hour. Leave the command topic unset.
+
+```json
+{ "command": "trigger-last", "maxAge": 3600000 }
+```
+
+`maxAge` is optional, in whole milliseconds. The command takes no schedule name or filters. It excludes paused, stopped and finished schedules. The search covers cron occurrences since the Unix epoch, explicit dates and up to 366 days of sun and moon events. If no occurrence is due within the window, nothing is sent. If several schedules tie for latest or the scheduler returns a time that goes backwards, a Catch node can handle the error and no schedule fires.
+
+The message follows the schedule's usual output with a freshly evaluated payload, `manualTrigger: true` and `scheduledEvent: false`. The cronplus `triggerTimestamp` is the original due time. The run count and next scheduled time are unchanged.
 
 When gate node
 --------------
